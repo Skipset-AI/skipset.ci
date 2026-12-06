@@ -71,12 +71,13 @@ if [ -f infra/ecs-services.txt ]; then
 fi
 [ -n "$SERVICES" ] || { echo "infra/ecs-services.txt lists no services" >&2; exit 1; }
 
-REFRESHED=0
+# Each refreshed service as name|new-task-definition|desiredCount, for the checks below.
+REFRESHED=""
 for service in $SERVICES; do
   NAME="skipset-$service-$ENVIRONMENT"
-  STATUS="$(aws ecs describe-services --cluster "$CLUSTER" --services "$NAME" --query 'services[0].status' --output text 2>/dev/null || echo MISSING)"
+  read -r STATUS CURRENT DESIRED < <(aws ecs describe-services --cluster "$CLUSTER" --services "$NAME" \
+    --query 'services[0].[status,taskDefinition,desiredCount]' --output text 2>/dev/null || echo "MISSING - 0")
   [ "$STATUS" = "ACTIVE" ] || continue
-  CURRENT="$(aws ecs describe-services --cluster "$CLUSTER" --services "$NAME" --query 'services[0].taskDefinition' --output text)"
   aws ecs describe-task-definition --task-definition "$CURRENT" --query 'taskDefinition' --output json \
     | jq --arg img "$IMAGE" --arg repo "$ECR_REPOSITORY" '
         .containerDefinitions |= map(if (.image | contains($repo)) then .image = $img else . end)
@@ -84,14 +85,116 @@ for service in $SERVICES; do
       ' > /tmp/td-"$service".json
   NEW="$(aws ecs register-task-definition --cli-input-json file:///tmp/td-"$service".json --query 'taskDefinition.taskDefinitionArn' --output text)"
   aws ecs update-service --cluster "$CLUSTER" --service "$NAME" --task-definition "$NEW" >/dev/null
-  REFRESHED=$((REFRESHED + 1))
+  REFRESHED="$REFRESHED $NAME|$NEW|$DESIRED"
 done
-[ "$REFRESHED" -gt 0 ] || { echo "no services refreshed" >&2; exit 1; }
+[ -n "$REFRESHED" ] || { echo "no services refreshed" >&2; exit 1; }
 
+# A refreshed service is not a shipped one. Until these checks were lost in the move
+# off GitHub Actions, the deploy waited for each rollout and compared the image ECS
+# runs with the one this job pushed. Without them a crash-looping build reads green:
+# the circuit breaker rolls the service back to the old image and nothing says so.
+PROBLEMS=""
+STARVED=""
+problem() { echo "ERROR: $*" >&2; PROBLEMS="$PROBLEMS"$'\n'"- $*"; }
+capacity_short() {
+  aws ecs describe-services --cluster "$CLUSTER" --services "$1" \
+    --query 'services[0].events[:10].message' --output text 2>/dev/null | grep -qi 'Capacity is unavailable'
+}
+
+# 1. Wait for every rollout. A service at desiredCount 0 (detect off-hours, dev
+#    scaled down to save cost) has nothing to roll out and is skipped.
+BUDGET="${STABILIZE_BUDGET_SECONDS:-900}"
+WAIT_ON=""
+for entry in $REFRESHED; do
+  IFS='|' read -r NAME NEW DESIRED <<<"$entry"
+  if [ "$DESIRED" = "0" ]; then echo "$NAME wants no tasks; not waiting on it"; else WAIT_ON="$WAIT_ON $entry"; fi
+done
+DEADLINE=$(( $(date +%s) + BUDGET ))
+while [ -n "$WAIT_ON" ]; do
+  PENDING=""
+  for entry in $WAIT_ON; do
+    IFS='|' read -r NAME NEW DESIRED <<<"$entry"
+    read -r TD STATE < <(aws ecs describe-services --cluster "$CLUSTER" --services "$NAME" \
+      --query 'services[0].deployments[?status==`PRIMARY`]|[0].[taskDefinition,rolloutState]' \
+      --output text 2>/dev/null || echo "UNKNOWN UNKNOWN")
+    if [ "$TD" = "UNKNOWN" ] || [ "$TD" = "None" ]; then
+      PENDING="$PENDING $entry"
+    elif [ "$TD" != "$NEW" ]; then
+      problem "$NAME moved off this build to ${TD##*/}: rolled back because its new tasks would not start (see the service's events), or a newer deploy took over"
+    elif [ "$STATE" = "FAILED" ]; then
+      problem "$NAME rollout failed"
+    elif [ "$STATE" = "COMPLETED" ]; then
+      echo "$NAME stable on ${NEW##*/}"
+    else
+      PENDING="$PENDING $entry"
+    fi
+  done
+  WAIT_ON="$PENDING"
+  [ -n "$WAIT_ON" ] || break
+  if [ "$(date +%s)" -ge "$DEADLINE" ]; then
+    for entry in $WAIT_ON; do
+      NAME="${entry%%|*}"
+      if capacity_short "$NAME"; then
+        # Fargate Spot running out is AWS's, not the build's: ECS keeps placing the
+        # new task definition. The image check below says what is serving meanwhile.
+        echo "WARNING: $NAME not stable after ${BUDGET}s: Fargate capacity unavailable" >&2
+      else
+        problem "$NAME did not stabilise within ${BUDGET}s"
+      fi
+    done
+    break
+  fi
+  sleep 15
+done
+
+# 2. Every task of every service that wants tasks runs the image this job pushed.
+#    Compare digests, not tags: the tag on a stale task definition can look right.
+WANT="$(aws ecr describe-images --repository-name "$ECR_REPOSITORY" --image-ids imageTag="$IMAGE_TAG" \
+  --query 'imageDetails[0].imageDigest' --output text)"
+echo "expected digest $WANT (tag ${IMAGE_TAG:0:12})"
+for entry in $REFRESHED; do
+  IFS='|' read -r NAME NEW DESIRED <<<"$entry"
+  [ "$DESIRED" != "0" ] || continue
+  TASKS="$(aws ecs list-tasks --cluster "$CLUSTER" --service-name "$NAME" --desired-status RUNNING \
+    --query 'taskArns' --output text 2>/dev/null || true)"
+  if [ -z "$TASKS" ] || [ "$TASKS" = "None" ]; then
+    if capacity_short "$NAME"; then
+      STARVED="$STARVED $NAME"
+      problem "$NAME wants $DESIRED task(s) and runs none: Fargate capacity unavailable (ECS keeps retrying; re-running the deploy won't help)"
+    else
+      problem "$NAME wants $DESIRED task(s) and runs none"
+    fi
+    continue
+  fi
+  # shellcheck disable=SC2086
+  GOT="$(aws ecs describe-tasks --cluster "$CLUSTER" --tasks $TASKS \
+    --query "tasks[].containers[?contains(image, '$ECR_REPOSITORY')].imageDigest[]" --output text | tr '\t' '\n' | sort -u | xargs)"
+  [ "$GOT" != "$WANT" ] || { echo "$NAME runs this build"; continue; }
+  GOT="$(for d in $GOT; do printf '%s ' "${d:0:19}"; done | xargs)"
+  problem "$NAME runs ${GOT:-no image} instead of this build (${WANT:0:19})"
+done
+
+# 3. Prod serves its API.
 if [ "$ENVIRONMENT" = "prod" ]; then
+  HEALTHY=0
   for _ in {1..12}; do
-    curl -fsS "https://api.skipset.co/healthz" && exit 0
+    if curl -fsS "https://api.skipset.co/healthz"; then HEALTHY=1; break; fi
     sleep 10
   done
-  exit 1
+  [ "$HEALTHY" = 1 ] || problem "https://api.skipset.co/healthz failing"
 fi
+
+[ -n "$PROBLEMS" ] || { echo "deploy landed: ${SHA:0:12} on$(for e in $REFRESHED; do printf ' %s' "${e%%|*}"; done)"; exit 0; }
+
+# Tell ops. A red job on the CI page alone is easy to miss. Never masks the failure.
+TOKEN="$(aws secretsmanager get-secret-value --secret-id skipset/telegram --query SecretString --output text 2>/dev/null || true)"
+CHAT="$(aws secretsmanager get-secret-value --secret-id skipset/telegram-ops-chat --query SecretString --output text 2>/dev/null || true)"
+if [ -n "$TOKEN" ] && [ -n "$CHAT" ]; then
+  HEAD="🟥 $ENVIRONMENT deploy of ${SHA:0:12} did not land"
+  [ -z "$STARVED" ] || HEAD="🟧 $ENVIRONMENT deploy of ${SHA:0:12}: services waiting on Fargate capacity"
+  TEXT="$HEAD$PROBLEMS"
+  [ -z "${JOB_ID:-}" ] || TEXT="$TEXT"$'\n'"${SKIPSET_CI_PUBLIC_URL:-https://ci.skipset.co}/v1/jobs/$JOB_ID"
+  curl -fsS -X POST "https://api.telegram.org/bot$TOKEN/sendMessage" \
+    --data-urlencode "chat_id=$CHAT" --data-urlencode "text=$TEXT" >/dev/null && echo "ops alerted" || true
+fi
+exit 1
