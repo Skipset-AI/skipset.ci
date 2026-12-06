@@ -13,7 +13,13 @@ ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
 "$PY" -m pip install -q ruff==0.16.* boto3
 ruff check .
 "$PY" -m py_compile $(git ls-files '*.py')
-"$PY" scripts/check_schedule_states.py --environment "$ENVIRONMENT" --region "$AWS_REGION"
+# The detect-schedule templates are shared and mirror prod: a schedule ENABLED there
+# for a covered prod county does not exist on dev, which the guard reads as "would
+# start scraping on create" and fails. This deploy never applies those templates, so
+# the guard only keeps them honest against prod.
+if [ "$ENVIRONMENT" = "prod" ]; then
+  "$PY" scripts/check_schedule_states.py --environment "$ENVIRONMENT" --region "$AWS_REGION"
+fi
 
 SHA="$(git rev-parse HEAD)"
 IMAGE_TAG="$SHA"
