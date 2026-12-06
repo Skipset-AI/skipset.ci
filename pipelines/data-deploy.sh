@@ -29,8 +29,13 @@ for service in api process outreach detect; do
     --output text 2>/dev/null | awk -F: '{print $NF}')"
   [ -n "$RUNNING" ] && break
 done
-if [[ "$RUNNING" =~ ^[0-9a-f]{40}$ ]] && [ "$RUNNING" != "$SHA" ] && [ -n "${GH_TOKEN:-${GITHUB_TOKEN:-}}" ]; then
-  STATUS="$(gh api "repos/${JOB_REPO}/compare/${RUNNING}...${SHA}" --jq .status 2>/dev/null || echo unknown)"
+# curl, not gh: the CI host has no gh, so this compare failed silently on every
+# deploy, read "unknown" and let stale commits through.
+GH_TOK="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
+if [[ "$RUNNING" =~ ^[0-9a-f]{40}$ ]] && [ "$RUNNING" != "$SHA" ] && [ -n "$GH_TOK" ]; then
+  STATUS="$(curl -fsS -m 20 -H "Authorization: Bearer $GH_TOK" -H "Accept: application/vnd.github+json" \
+    "https://api.github.com/repos/${JOB_REPO}/compare/${RUNNING}...${SHA}?per_page=1" | jq -r '.status // "unknown"')" \
+    || STATUS=unknown
   echo "$CLUSTER runs ${RUNNING:0:12}; deploy ${SHA:0:12} ($STATUS)"
   if [ "$STATUS" = "behind" ]; then
     echo "Refusing stale deploy: commit is older than what $CLUSTER runs" >&2
