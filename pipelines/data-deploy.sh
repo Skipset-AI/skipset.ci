@@ -63,8 +63,16 @@ fi
 REGISTRY="$ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com"
 IMAGE="$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
 
+# skipset.data owns the list (infra/ecs-services.txt, checked against its ECS stack
+# by tests/test_outreach_send_role.py). The fallback is the list from before it did.
+SERVICES="api detect process outreach outreach-send"
+if [ -f infra/ecs-services.txt ]; then
+  SERVICES="$(grep -v '^[[:space:]]*#' infra/ecs-services.txt | xargs)"
+fi
+[ -n "$SERVICES" ] || { echo "infra/ecs-services.txt lists no services" >&2; exit 1; }
+
 REFRESHED=0
-for service in api detect process outreach outreach-send; do
+for service in $SERVICES; do
   NAME="skipset-$service-$ENVIRONMENT"
   STATUS="$(aws ecs describe-services --cluster "$CLUSTER" --services "$NAME" --query 'services[0].status' --output text 2>/dev/null || echo MISSING)"
   [ "$STATUS" = "ACTIVE" ] || continue
