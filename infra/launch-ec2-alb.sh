@@ -1,4 +1,13 @@
 #!/usr/bin/env bash
+# NOTE (2026-12-19): ci.skipset.co no longer has its own ALB. It is served by the
+# prod ALB (skipset-alb-prod) on a host rule in skipset.data infra/ecs-cluster.yaml
+# (CiTargetGroup / CiListenerRule / CiControllerIngressFromAlb, condition RouteCi).
+# The skipset-ci ALB, the skipset-ci-ctrl target group and the ALB SG rule were
+# deleted to save ~$23/mo. To rebuild the controller, run only the instance part
+# of this script, then point the prod stack at the new instance:
+#   (skipset.data) ENVIRONMENT=prod infra/deploy-stack.sh --execute \
+#     CiControllerInstanceId=<new i-...> CiControllerSecurityGroupId=<skipset-ci-ec2 sg>
+# Running the ALB section below would recreate the old, now-unused load balancer.
 set -euo pipefail
 export AWS_PROFILE="${AWS_PROFILE:-skipset}"
 export AWS_REGION="${AWS_REGION:-us-east-1}"
